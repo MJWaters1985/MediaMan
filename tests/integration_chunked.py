@@ -302,6 +302,54 @@ async def main():
           job["status"] == "failed" and "video timing changed" in (job["message"] or "") and os.path.exists(src),
           job["message"])
 
+    # 2f) an encode interrupted under 1.10: its chunks (cut at evenly spaced times from the video's first packet)
+    # are kept when the original's real frame times show they start on the right frames, else encoded again
+    def old_work(src, codec, n_chunks):
+        s = probe.summarize(probe.ffprobe(src, False))
+        plan = transcode.make_plan(src, s, force=True)
+        wd, n_per = plan["workdir"], transcode.chunk_frames(s)
+        fps, ext = float(transcode.exact_fps(s)), transcode.RAW_FORMAT[codec][1]
+        os.makedirs(wd, exist_ok=True)
+        for k in range(n_chunks):          # 1.10's cut points
+            ss = (s.get("vstart") or 0) + (k * n_per - 0.5) / fps if k else None
+            subprocess.run(transcode.chunk_command(src, f"{wd}/c{k:05d}{ext}", s, codec, plan["crf"], ss, n_per),
+                           check=True, capture_output=True)
+        st = os.stat(src)
+        json.dump({"v": 1, "src": [st.st_size, int(st.st_mtime)], "codec": codec, "chunk": n_per,
+                   "sig": transcode.worker._settings_sig(s, codec), "src_frames": frames(src), "crf": plan["crf"],
+                   "vmaf": plan.get("vmaf"), "chunks": [n_per] * n_chunks}, open(f"{wd}/state.json", "w"))
+
+    for name, codec, gaps in (("1.10 chunks, even frame times", "hevc", False),
+                              ("1.10 chunks, gaps and undecodable frames", "av1", True)):
+        config.update({"target_codec": codec})
+        src = "/tmp/lib/src-old-" + ("gaps" if gaps else "even") + ".mkv"
+        if gaps:
+            gap_source(src)
+        else:
+            make_source(src, 12)
+        ref = src + ".ref.mkv"
+        sh(f"cp {src} {ref}")
+        old_work(src, codec, 2)
+        t = time.time()
+        jid, _ = await run_job(src)
+        job = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+        logs = " | ".join(r["msg"] for r in db.q("SELECT msg FROM log WHERE ts>=?", (t - 1,)))
+        if gaps:
+            check(f"{name}: chunks refused and encoded again", "encoding again from the start" in logs and
+                  "evenly spaced" in logs and "resuming at chunk" not in logs, logs[:300])
+        else:
+            check(f"{name}: chunks kept and the encode resumed after them", "keeping the 2 chunks" in logs and
+                  "resuming at chunk 3" in logs, logs[:300])
+        check(f"{name}: job done", job["status"] == "done", job["message"])
+        if job["status"] != "done":
+            continue
+        want, got = decodable(ref), rel_times(job["path"])
+        worst = max((abs(a - b) for a, b in zip(want, got)), default=99) if len(got) == len(want) else 99
+        check(f"{name}: every frame at its original time against the audio", worst <= 0.0015,
+              f"{len(want)} → {len(got)} frames, worst {worst * 1000:.1f} ms")
+        mp, n = min_psnr(ref, job["path"])
+        check(f"{name}: the right picture at each time (min PSNR {mp:.1f} dB over {n} frames)", mp > 30)
+
     # 3) Pause queue freezes the running job; resume continues it
     from app import config
     config.update({"target_codec": "hevc"})

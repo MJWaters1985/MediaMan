@@ -47,6 +47,35 @@ def seek_time(kept: list[float], start_frame: int, file_start: float) -> float |
     return (kept[start_frame - 1] + kept[start_frame]) / 2 - file_start
 
 
+SEEK_MARGIN = 0.002    # seconds: an old cut point this close to a frame's time is too close to call
+
+
+def old_chunks_problem(kept: list[float], chunks: list[int], counted: int, vstart: float, fps: float,
+                       file_start: float) -> str | None:
+    """Whether chunks encoded by MediaMan 1.10 and earlier hold exactly the frames this version would put in them.
+    Those releases cut chunk k (first frame b, 0-based among the frames a decoder outputs) at the input seek
+    `vstart + (b - 0.5) / fps`, which assumes evenly spaced frames from the video's first packet. The chunk starts on
+    frame b exactly when that time falls between frame b - 1 and frame b of the original's real times (`kept`, as
+    seek_time uses them); a chunk then holds `chunks[k]` consecutive decoded frames from there. None when every
+    finished chunk starts where it should; else why they can't be used."""
+    if counted != len(kept):
+        return f"they were counted against {counted:,} frames, the original has {len(kept):,}"
+    b = 0
+    for k, n in enumerate(chunks):
+        if n <= 0:
+            return f"chunk {k + 1} is empty"
+        if b:
+            ss = vstart + (b - 0.5) / fps
+            lo, hi = kept[b - 1] - file_start, kept[b] - file_start
+            if not lo + SEEK_MARGIN < ss < hi - SEEK_MARGIN:
+                return (f"chunk {k + 1} was cut at {_clock(ss)}, not between frames {b:,} and {b + 1:,} "
+                        f"({_clock(lo)} and {_clock(hi)}): the original's frame times aren't evenly spaced there")
+        b += n
+        if b > len(kept):
+            return f"they hold {b:,} frames, more than the original's {len(kept):,}"
+    return None
+
+
 def timestamps_v2(times: list[float], shift: float = 0.0) -> str:
     """An mkvmerge timestamp file (format v2): one time in milliseconds per frame, in presentation order."""
     return "# timestamp format v2\n" + "".join(f"{(t + shift) * 1000:.3f}\n" for t in times)

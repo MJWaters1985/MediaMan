@@ -79,3 +79,53 @@ def test_compare_catches_frame_and_track_count_changes():
     src = frames(100)
     assert "frame count changed (100 → 99)" in timing.compare(src, src[:99], [], [])
     assert "audio track count changed" in timing.compare(src, src, [(0, 4)], [])
+
+
+FPS = 24000 / 1001
+
+
+def _ms(times):
+    return [round(t, 3) for t in times]        # Matroska keeps milliseconds
+
+
+def test_old_chunks_kept_when_frames_are_evenly_spaced():
+    kept = _ms([i / FPS for i in range(1000)])
+    assert timing.old_chunks_problem(kept, [288, 288, 288], 1000, 0.0, FPS, 0.0) is None
+
+
+def test_old_chunks_kept_with_a_file_start_offset():
+    # video and file both start at 10 s (a cut with timestamps kept): -ss counts from the file's start
+    kept = _ms([10 + i / FPS for i in range(1000)])
+    assert timing.old_chunks_problem(kept, [288, 288], 1000, 0.0, FPS, 10.0) is None
+
+
+def test_old_chunks_refused_after_a_gap():
+    times = [i / FPS for i in range(1000)]
+    kept = _ms(times[:100] + times[101:] + [1000 / FPS])     # one frame's time missing at frame 100
+    why = timing.old_chunks_problem(kept, [288, 288], 1000, 0.0, FPS, 0.0)
+    assert why and "chunk 2" in why and "evenly spaced" in why
+
+
+def test_old_chunks_fine_when_the_gap_comes_after_them():
+    times = [i / FPS for i in range(1001)]
+    kept = _ms(times[:700] + times[701:])                   # gap after the finished chunks' last cut point
+    assert timing.old_chunks_problem(kept, [288, 288], 1000, 0.0, FPS, 0.0) is None
+
+
+def test_old_chunks_refused_when_undecodable_frames_moved_the_cut_points():
+    # 1.10 measured from the first packet (vstart 0), but the first 3 frames can't be decoded: frame 0 is at 3 frames
+    kept = _ms([(i + 3) / FPS for i in range(1000)])
+    assert timing.old_chunks_problem(kept, [288, 288], 1000, 0.0, FPS, 0.0)
+
+
+def test_old_chunks_refused_when_counted_differently_or_too_long():
+    kept = _ms([i / FPS for i in range(500)])
+    assert "counted" in timing.old_chunks_problem(kept, [288], 499, 0.0, FPS, 0.0)
+    assert "more than" in timing.old_chunks_problem(kept, [288, 288], 500, 0.0, FPS, 0.0)
+    assert "empty" in timing.old_chunks_problem(kept, [288, 0], 500, 0.0, FPS, 0.0)
+
+
+def test_old_chunks_kept_when_the_video_starts_late():
+    # video starts 15 ms after the audio (vstart 0.015 in 1.10's probe): the old cut points include it
+    kept = _ms([0.015 + i / FPS for i in range(1000)])
+    assert timing.old_chunks_problem(kept, [288, 288], 1000, 0.015, FPS, 0.0) is None

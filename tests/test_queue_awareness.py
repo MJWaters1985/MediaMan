@@ -165,3 +165,38 @@ def test_retry_waits_for_the_cancelled_run_to_stop(tmp_path, monkeypatch):
         asyncio.run(go())
     finally:
         config.update({"concurrent_jobs": before})
+
+
+def _v1_work(tmp_path, **extra):
+    import json
+    from app import transcode
+    src = tmp_path / "H (2012).mkv"
+    src.write_bytes(b"x" * 100)
+    s = {"fps": 23.976, "fps_rational": "24000/1001"}
+    plan = {"workdir": transcode.workdir_for(str(src)), "codec": "hevc"}
+    os.makedirs(plan["workdir"])
+    st = os.stat(src)
+    state = {"v": 1, "src": [st.st_size, int(st.st_mtime)], "codec": "hevc", "chunk": transcode.chunk_frames(s),
+             "sig": transcode.worker._settings_sig(s, "hevc"), "src_frames": 9000, "crf": 20,
+             "vmaf": {"crf": 20}, "chunks": [2877, 2877], **extra}
+    json.dump(state, open(os.path.join(plan["workdir"], "state.json"), "w"))
+    for i in range(2):
+        open(os.path.join(plan["workdir"], f"c{i:05d}.hevc"), "wb").write(b"z")
+    return str(src), s, plan
+
+
+def test_old_version_chunks_are_offered_for_reuse(tmp_path):
+    from app import transcode
+    src, s, plan = _v1_work(tmp_path)
+    st = transcode.worker._load_state(src, s, plan)
+    assert st["v"] == 2 and st["old_chunks"] == [2877, 2877] and st["old_frames"] == 9000
+    assert "src_frames" not in st and "chunks" not in st and st["vmaf"] == {"crf": 20}   # frames are read again
+    assert os.path.exists(os.path.join(plan["workdir"], "c00001.hevc"))
+
+
+@pytest.mark.parametrize("extra", [{"joined": True}, {"codec": "av1"}, {"sig": "other settings"}])
+def test_old_version_work_that_cant_be_checked_is_removed(tmp_path, extra):
+    from app import transcode
+    src, s, plan = _v1_work(tmp_path, **extra)
+    st = transcode.worker._load_state(src, s, plan)
+    assert "old_chunks" not in st and not os.path.exists(os.path.join(plan["workdir"], "c00000.hevc"))

@@ -1187,6 +1187,12 @@ class Worker:
                 state = json.load(fh)
             if all(state.get(k) == v for k, v in want.items()):
                 return state
+            if (state.get("v") == 1 and all(state.get(k) == v for k, v in want.items() if k != "v")
+                    and state.get("chunks") and state.get("src_frames") and not state.get("joined")):
+                # chunks from 1.10 or earlier: kept only if the original's real frame times show they hold the
+                # same frames this version would cut (checked in _encode_chunked once the times are read)
+                return dict(want, crf=state.get("crf"), vmaf=state.get("vmaf"),
+                            old_chunks=state["chunks"], old_frames=state["src_frames"])
         except (OSError, ValueError):
             pass
         shutil.rmtree(wd, ignore_errors=True)
@@ -1218,6 +1224,8 @@ class Worker:
         kept = read_frame_times(os.path.join(wd, TIMES_FILE))
         if len(kept) != state["src_frames"]:
             return self._fail("the saved frame times of the original don't match its frame count")
+        if "old_chunks" in state:
+            self._adopt_old_chunks(wd, path, s, state, kept, ext)
         expected = state["src_frames"]
         dur = expected / fps
         total_chunks = max(1, -(-expected // n_per))
@@ -1336,6 +1344,32 @@ class Worker:
         raise RuntimeError(msg)
 
     # ------------------------------------------------------------ frame timing (see timing.py)
+    def _adopt_old_chunks(self, wd: str, path: str, s: dict, state: dict, kept: list[float], ext: str):
+        """Keep the finished chunks of an encode interrupted under 1.10 or earlier when they hold exactly the frames
+        this version would put in them (timing.old_chunks_problem), else delete them and start the encode again."""
+        name = os.path.basename(path)
+        old, counted = state.pop("old_chunks"), state.pop("old_frames")
+        files = [os.path.join(wd, f"c{i:05d}{ext}") for i in range(len(old))]
+        why = timing.old_chunks_problem(kept, old, counted, float(s.get("vstart") or 0), float(exact_fps(s)),
+                                        state["file_start"])
+        if why is None and not all(os.path.isfile(f) and os.path.getsize(f) for f in files):
+            why = "some of their files are missing"
+        if why is None:
+            state["chunks"] = old
+            db.log("info", "transcode", f"{name}: keeping the {len(old)} chunks encoded by an earlier version — "
+                                        f"they start on the same frames this version would use")
+        else:
+            state["chunks"] = []
+            for f in os.listdir(wd):
+                if f.startswith("c") and f[1:6].isdigit():
+                    try:
+                        os.unlink(os.path.join(wd, f))
+                    except OSError:
+                        pass
+            db.log("info", "transcode", f"{name}: encoding again from the start — the {len(old)} chunks encoded by "
+                                        f"an earlier version can't be used: {why}")
+        self._save_state(wd, state)
+
     async def _read_frame_times(self, jid: int, path: str, wd: str) -> tuple[list[float], float] | None:
         """Read the time of every video frame in the original (one pass over the file, no decoding) and save them in
         the work folder: TIMES_FILE (presentation order, frames a decoder outputs) and PACKETS_FILE (packet sizes, for
