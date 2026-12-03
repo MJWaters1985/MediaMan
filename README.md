@@ -91,7 +91,11 @@ language and default/forced flags. MP4 `mov_text` becomes SRT; broadcast caption
 **Before the original is replaced**, the result must have:
 
 - a video stream, with a duration within 1% of the source
-- for chunked encodes, exactly the source's frame count
+- every video frame at the original's time, and every audio track starting and ending at the original's
+  time, measured against each other (frames within the 1 ms that Matroska stores, audio within 3 ms).
+  This compares all frames, so it catches a dropped or repeated frame anywhere, or picture and sound
+  drifting apart, even when the frame count and duration still match. It reads the new file once more
+  (a few minutes for a 4K film).
 - the same audio tracks and channel counts, and the same number of subtitle tracks
 - the same HDR transfer, plus the mastering display, Dolby Vision and HDR10+ metadata where the source had them
 - for Dolby Vision, profile 8. The Dolby Vision metadata isn't passed through the encoder: `dovi_tool`
@@ -133,7 +137,10 @@ about 3.4× faster on a 24-thread Ryzen.
 (a redeploy, NAS reboot or app update), the job goes back into the queue and resumes after the last
 finished chunk; the quality search isn't repeated. When the last chunk is done, the chunks are
 joined, HDR10+ metadata is injected if the source had it, and mkvmerge adds the source's audio,
-subtitles, chapters and fonts back (it also writes the Dolby Vision configuration). mkvmerge stores
+subtitles, chapters and fonts back (it also writes the Dolby Vision configuration).
+Chunks are cut at the original's real frame times, and the joined video gets those times back, so
+the picture stays in step with the sound even where the original's frame times have gaps (some disc
+remuxes have a few frames' worth; a few have seconds). mkvmerge stores
 three-letter languages in their bibliographic form (`fre`, `ger`), which Jellyfin treats the same.
 GPU encodes, variable-frame-rate video and AV1 Dolby Vision still run as a single encode.
 

@@ -169,10 +169,16 @@ def test_chunked_plan_rules():
     assert not transcode.chunkable(dict(base, dovi=True), "software", "av1")   # AV1 DV stays one encode
     assert not transcode.chunkable(dict(base, cfr=False), "software", "av1")   # VFR
     assert not transcode.chunkable(base, "vaapi", "hevc")                      # GPU
-    cmd = transcode.chunk_command("/in.mkv", "/w/c1.obu", base, "av1", 24, 2877, 2877)
+    cmd = transcode.chunk_command("/in.mkv", "/w/c1.obu", base, "av1", 24, 119.974021, 2877)
     j = " ".join(cmd)
     assert "-ss 119.974021" in j and "-frames:v 2877" in j and "-f obu" in j and "-an" in j
-    assert "-ss" not in " ".join(transcode.chunk_command("/in.mkv", "/w/c0.obu", base, "av1", 24, 0, 2877))
+    assert "-ss" not in " ".join(transcode.chunk_command("/in.mkv", "/w/c0.obu", base, "av1", 24, None, 2877))
+
+
+def test_single_pass_keeps_the_source_time_base():
+    s = S(**UHD, cfr=True, vduration=7200, fps=23.976, fps_rational="24000/1001")
+    j = " ".join(transcode.build_command("/in.mkv", "/out.mkv", s, "software", "av1", "sw", 24))
+    assert "-fps_mode passthrough -enc_time_base:v demux" in j
 
 
 def test_queue_pause_is_saved():

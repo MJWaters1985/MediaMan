@@ -14,7 +14,7 @@ import signal
 import subprocess
 import time
 
-from . import config, db, probe
+from . import config, db, probe, timing
 
 CODEC_RANK = {"av1": 3, "hevc": 2, "vp9": 2, "h264": 1}
 ENCODERS = {
@@ -430,17 +430,19 @@ def _scaled(s: dict, max_h: int) -> tuple[int, int] | None:
     return w, max_h
 
 
+def audio_reencoded(au: dict) -> bool:
+    """Whether this audio track is converted (lossless to E-AC-3) rather than copied."""
+    if config.get("audio_policy") != "eac3_lossless":
+        return False
+    c, prof = au.get("codec") or "", au.get("profile") or ""
+    return c in LOSSLESS_AUDIO or c.startswith("pcm_") or (c == "dts" and ("MA" in prof or "X" in prof))
+
+
 def _stream_args(s: dict) -> list[str]:
     a = ["-map", "0:V:0", "-disposition:v:0", "default"]
     for i, au in enumerate(s.get("audio", [])):
         a += ["-map", f"0:a:{i}"]
-        lossy_ok = True
-        if config.get("audio_policy") == "eac3_lossless":
-            c = (au.get("codec") or "")
-            prof = (au.get("profile") or "")
-            if c in LOSSLESS_AUDIO or c.startswith("pcm_") or (c == "dts" and ("MA" in prof or "X" in prof)):
-                lossy_ok = False
-        if lossy_ok:
+        if not audio_reencoded(au):
             a += [f"-c:a:{i}", "copy"]
         else:
             a += [f"-c:a:{i}", "eac3", f"-b:a:{i}", "640k", f"-ac:a:{i}", str(min(6, au.get("channels") or 6))]
@@ -521,7 +523,9 @@ def build_command(src: str, dst: str, s: dict, backend: str, codec: str, mode: s
         cmd += ["-vf", ",".join(vf)]
     cmd += _encoder_args(eff_backend, codec, depth, q, s) + _color_args(s)
     stamp = f"{codec}/{eff_backend}/q{q} {dt.date.today().isoformat()}"
-    cmd += ["-fps_mode", "passthrough", "-metadata", f"MEDIAMAN_TRANSCODED={stamp}",
+    # keep each frame's own time: without the demuxer's time base ffmpeg snaps frame times to 1/frame rate, which
+    # is wrong (and drifts) whenever the file's nominal rate isn't exact
+    cmd += ["-fps_mode", "passthrough", "-enc_time_base:v", "demux", "-metadata", f"MEDIAMAN_TRANSCODED={stamp}",
             "-max_muxing_queue_size", "9999", "-f", "matroska", dst]
     return cmd
 
@@ -554,14 +558,14 @@ def chunk_frames(s: dict) -> int:
     return max(1, round(CHUNK_SECONDS * exact_fps(s)))
 
 
-def chunk_command(src: str, out: str, s: dict, codec: str, crf: int, start_frame: int, nframes: int) -> list[str]:
-    """Encode source frames [start_frame, start_frame + nframes) to a raw video stream.
-    The input seek lands half a frame before the first wanted frame: ffmpeg decodes from the previous
-    keyframe and drops everything earlier, so consecutive chunks neither overlap nor leave gaps."""
-    ss = (s.get("vstart") or 0) + (start_frame - 0.5) / exact_fps(s) if start_frame else 0
+def chunk_command(src: str, out: str, s: dict, codec: str, crf: int, ss: float | None, nframes: int) -> list[str]:
+    """Encode `nframes` source frames to a raw video stream, starting at the frame the input seek `ss` lands on
+    (timing.seek_time: halfway between the wanted frame and the one before it, from the original's real frame
+    times). ffmpeg decodes from the previous keyframe and drops everything earlier, so consecutive chunks neither
+    overlap nor leave gaps, even where the original's frame times have gaps. ss None: from the start."""
     size = _scaled(s, int(config.get("max_height") or 0))
     cmd = [probe.FFMPEG, "-hide_banner", "-nostdin", "-y", "-v", "error", "-progress", "pipe:1", "-nostats"]
-    if ss > 0:
+    if ss is not None and ss > 0:
         cmd += ["-ss", f"{ss:.6f}"]
     cmd += ["-i", src, "-map", "0:V:0", "-an", "-sn", "-dn"]
     if size:
@@ -1122,8 +1126,6 @@ class Worker:
             problem = "output has no video stream"
         elif dur_in and abs(dur_in - dur_out) > max(2.0, dur_in * 0.01):
             problem = f"duration mismatch ({dur_in:.0f}s vs {dur_out:.0f}s)"
-        elif plan.get("chunked") and plan.get("frame_problem"):
-            problem = plan["frame_problem"]
         elif len(out.get("audio", [])) != len(s.get("audio", [])):
             problem = "audio track count changed"
         elif [a.get("channels") for a in out.get("audio", [])] != [a.get("channels") for a in s.get("audio", [])] \
@@ -1141,8 +1143,13 @@ class Worker:
             db.x("UPDATE jobs SET status='skipped', progress=1, new_size=?, finished=?, message=? WHERE id=?",
                  (new_size, time.time(), msg, jid))
             return
+        if not problem:
+            problem = await self._timing_problem(jid, path, tmp, s, plan)
+            if jid in self.cancelled:
+                return
         if problem:
-            os.unlink(tmp)
+            if os.path.exists(tmp):
+                os.unlink(tmp)
             raise RuntimeError("verification failed: " + problem)
         final = await asyncio.to_thread(self._replace, path, tmp, plan["output"])
         db.x("DELETE FROM transcode_skips WHERE path IN (?,?)", (path, final))
@@ -1170,7 +1177,7 @@ class Worker:
         wd = plan["workdir"]
         f = os.path.join(wd, "state.json")
         st = os.stat(path)
-        want = {"v": 1, "src": [st.st_size, int(st.st_mtime)], "codec": plan["codec"],
+        want = {"v": 2, "src": [st.st_size, int(st.st_mtime)], "codec": plan["codec"],
                 "chunk": chunk_frames(s), "sig": self._settings_sig(s, plan["codec"])}
         try:
             with open(f) as fh:
@@ -1197,28 +1204,17 @@ class Worker:
         name = os.path.basename(path)
         q = shlex.quote
         if not state.get("src_frames"):
-            # exact count of the source's video frames (reads the whole file once, no decoding); tags can be stale
-            self._enter(jid, "Counting frames", "reading the whole film to count its frames exactly")
-            # packets in the whole file, minus frames the decoder discards at the very start (a file cut on an
-            # open GOP begins with frames that reference the missing previous GOP)
-            cnt, head = os.path.join(wd, PACKETS_FILE), os.path.join(wd, "head.txt")
-            fp = q(probe.FFPROBE)
-            # one line per video packet with its size: the count, and the source bytes behind each chunk
-            ok, err = await self._sh(jid, f"{fp} -v error -select_streams V:0 "
-                                          f"-show_entries packet=size -of csv=p=0 {q(path)} > {q(cnt)} && "
-                                          f"{fp} -v error -select_streams V:0 -read_intervals %+10 -count_packets "
-                                          f"-count_frames -show_entries stream=nb_read_packets,nb_read_frames "
-                                          f"-of json {q(path)} > {q(head)}", read_total=os.path.getsize(path))
-            try:
-                total = len(read_packet_sizes(cnt))
-                if not total:
-                    raise ValueError("no packets")
-                h = json.load(open(head))["streams"][0]
-                state["src_frames"] = total - max(0, int(h["nb_read_packets"]) - int(h["nb_read_frames"]))
-            except (OSError, ValueError, IndexError, KeyError):
-                ok = False
-            if not ok:
-                return False if jid in self.cancelled else self._fail(f"couldn't count source frames: {err_summary(err)}")
+            # every video frame's time in the original (reads the whole file once, no decoding); tags can be stale
+            self._enter(jid, "Counting frames", "reading the time of every frame in the film")
+            got_times = await self._read_frame_times(jid, path, wd)
+            if not got_times:
+                return False
+            kept, file_start = got_times
+            state.update(src_frames=len(kept), file_start=file_start)
+            self._save_state(wd, state)
+        kept = read_frame_times(os.path.join(wd, TIMES_FILE))
+        if len(kept) != state["src_frames"]:
+            return self._fail("the saved frame times of the original don't match its frame count")
         expected = state["src_frames"]
         dur = expected / fps
         total_chunks = max(1, -(-expected // n_per))
@@ -1245,7 +1241,9 @@ class Worker:
                 self._enter_once(jid, "Encoding", msg)
                 for retry in range(3):
                     self.last.pop(jid, None)
-                    ok, err = await self._ffmpeg(jid, chunk_command(path, out + ".part", s, codec, crf, done, n_per),
+                    ss = timing.seek_time(kept, done, state["file_start"]) if done < expected else \
+                        kept[-1] + 1 / fps - state["file_start"]       # past the last frame: an empty last chunk
+                    ok, err = await self._ffmpeg(jid, chunk_command(path, out + ".part", s, codec, crf, ss, n_per),
                                                  dur, offset=done / fps)
                     if ok or jid in self.cancelled or not err.startswith(STALLED) or retry == 2:
                         break
@@ -1287,8 +1285,8 @@ class Worker:
                 except OSError:
                     pass
         frames = sum(state["chunks"])
-        if frames != expected:      # a misplaced chunk join would add or lose a frame there (audio drifts)
-            plan["frame_problem"] = f"frame count changed ({expected} → {frames})"
+        if frames != expected:      # a misplaced chunk join adds or loses a frame there: fail now, not after the mux
+            return self._fail(f"frame count changed ({expected} → {frames})")
         if plan.get("dv_convert") and not state.get("dv_converted"):
             if not await self._dv_from_source(jid, path, video, wd, frames):
                 return False
@@ -1310,9 +1308,18 @@ class Worker:
                                  read_total=os.path.getsize(path))
         if not ok:
             return False if jid in self.cancelled else self._fail(f"copying audio/subtitles failed: {err_summary(err)}")
-        fr = s.get("fps_rational") or f"{fps}"
         self._enter(jid, "Final file", "putting the new video, audio and subtitles together")
-        ok, err = await self._sh(jid, f"mkvmerge -q -o {q(plan['tmp'])} --default-duration 0:{fr}fps {q(video)} "
+        # ffmpeg moved the audio and subtitles when it copied them (it counts from the file's start time); move the
+        # original frame times by the same amount, measured on the first audio track
+        shift = -state["file_start"]
+        src_a, side_a = await self._audio_edges(jid, path, s.get("duration") or 0, wd), \
+            await self._audio_edges(jid, side, s.get("duration") or 0, wd)
+        if src_a and side_a:
+            shift = side_a[0][0] - src_a[0][0]
+        ts = os.path.join(wd, "timestamps-v2.txt")
+        with open(ts, "w") as fh:
+            fh.write(timing.timestamps_v2(kept, shift))
+        ok, err = await self._sh(jid, f"mkvmerge -q -o {q(plan['tmp'])} --timestamps 0:{q(ts)} {q(video)} "
                                       f"{q(side)}; rc=$?; [ $rc -le 1 ]",
                                  read_total=os.path.getsize(video) + os.path.getsize(side))
         if not ok:
@@ -1324,6 +1331,117 @@ class Worker:
     @staticmethod
     def _fail(msg: str):
         raise RuntimeError(msg)
+
+    # ------------------------------------------------------------ frame timing (see timing.py)
+    async def _read_frame_times(self, jid: int, path: str, wd: str) -> tuple[list[float], float] | None:
+        """Read the time of every video frame in the original (one pass over the file, no decoding) and save them in
+        the work folder: TIMES_FILE (presentation order, frames a decoder outputs) and PACKETS_FILE (packet sizes, for
+        the early size projections). Returns (times, the file's start time), or None when cancelled."""
+        q, fp = shlex.quote, shlex.quote(probe.FFPROBE)
+        os.makedirs(wd, exist_ok=True)
+        raw, head = os.path.join(wd, "packets-raw.txt"), os.path.join(wd, "head.txt")
+        # frames the decoder discards at the very start: a file cut on an open GOP begins with frames that
+        # reference the missing previous GOP
+        ok, err = await self._sh(jid, f"{fp} -v error -select_streams V:0 -show_entries packet=pts_time,size "
+                                      f"-of csv=p=0 {q(path)} > {q(raw)} && "
+                                      f"{fp} -v error -select_streams V:0 -read_intervals %+10 -count_packets "
+                                      f"-count_frames -show_entries stream=nb_read_packets,nb_read_frames:"
+                                      f"format=start_time -of json {q(path)} > {q(head)}",
+                                 read_total=os.path.getsize(path))
+        if jid in self.cancelled:
+            return None
+        try:
+            if not ok:
+                raise ValueError(err_summary(err))
+            with open(raw) as fh:
+                times, sizes = timing.parse_packets(fh)
+            if not times:
+                raise ValueError("no video packets")
+            h = json.load(open(head))
+            hs = h["streams"][0]
+            kept = timing.kept_times(times, int(hs["nb_read_packets"]) - int(hs["nb_read_frames"]))
+            file_start = float((h.get("format") or {}).get("start_time") or 0)
+        except (OSError, ValueError, IndexError, KeyError) as e:
+            return self._fail(f"couldn't read the original's frame times: {e}")
+        with open(os.path.join(wd, TIMES_FILE + ".part"), "w") as fh:
+            fh.write("".join(f"{t:.6f}\n" for t in kept))
+        os.replace(os.path.join(wd, TIMES_FILE + ".part"), os.path.join(wd, TIMES_FILE))
+        with open(os.path.join(wd, PACKETS_FILE + ".part"), "w") as fh:
+            fh.write("".join(f"{n}\n" for n in sizes))
+        os.replace(os.path.join(wd, PACKETS_FILE + ".part"), os.path.join(wd, PACKETS_FILE))
+        for f in (raw, head):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        return kept, file_start
+
+    async def _video_times(self, jid: int, path: str, wd: str) -> list[float] | None:
+        """Presentation times of every video frame in a (new) file, in order; None if they can't be read."""
+        dest = os.path.join(wd, "new-times.txt")
+        ok, _ = await self._sh(jid, f"{shlex.quote(probe.FFPROBE)} -v error -select_streams V:0 -show_entries "
+                                    f"packet=pts_time,size -of csv=p=0 {shlex.quote(path)} > {shlex.quote(dest)}",
+                               read_total=os.path.getsize(path))
+        try:
+            if not ok:
+                return None
+            with open(dest) as fh:
+                return timing.parse_packets(fh)[0]
+        except (OSError, ValueError):
+            return None
+        finally:
+            if os.path.exists(dest):
+                os.unlink(dest)
+
+    async def _audio_edges(self, jid: int, path: str, duration: float, wd: str) -> list[tuple[float, float]]:
+        """(first packet's time, last packet's time) of each audio track, in track order. Reads the first 30 s and
+        the last 90 s only."""
+        iv = f"%+30,{duration - 90:.3f}%" if duration > 150 else ""
+        dest = os.path.join(wd, "audio-edges.txt")
+        ok, _ = await self._sh(jid, f"{shlex.quote(probe.FFPROBE)} -v error -select_streams a "
+                                    + (f"-read_intervals {shlex.quote(iv)} " if iv else "")
+                                    + f"-show_entries packet=stream_index,pts_time -of csv=p=0 "
+                                      f"{shlex.quote(path)} > {shlex.quote(dest)}")
+        try:
+            if not ok:
+                return []
+            with open(dest) as fh:
+                edges = timing.parse_edges(fh)
+            return [edges[i] for i in sorted(edges)]
+        except OSError:
+            return []
+        finally:
+            if os.path.exists(dest):
+                os.unlink(dest)
+
+    async def _timing_problem(self, jid: int, path: str, new: str, s: dict, plan: dict) -> str | None:
+        """Compare the new file's frame and audio timing with the original's (timing.compare)."""
+        wd = plan["workdir"]
+        self._detail(jid, "reading the original's frame times")
+        if plan.get("chunked") and os.path.exists(os.path.join(wd, TIMES_FILE)):
+            src_v = read_frame_times(os.path.join(wd, TIMES_FILE))
+        else:
+            got = await self._read_frame_times(jid, path, wd)
+            if not got:
+                return None if jid in self.cancelled else "couldn't read the original's frame times"
+            src_v = got[0]
+        self._detail(jid, "reading the new file's frame times")
+        out_v = await self._video_times(jid, new, wd)
+        if jid in self.cancelled:
+            return None
+        if out_v is None:
+            return "couldn't read the new file's frame times"
+        self._detail(jid, "comparing audio and picture timing")
+        dur = s.get("duration") or 0
+        src_a, out_a = await self._audio_edges(jid, path, dur, wd), await self._audio_edges(jid, new, dur, wd)
+        tol = [timing.AUDIO_TOLERANCE_REENCODED if audio_reencoded(au) else timing.AUDIO_TOLERANCE_COPY
+               for au in s.get("audio", [])]
+        if len(tol) != len(src_a):
+            tol = None
+        problem = timing.compare(src_v, out_v, src_a, out_a, tol)
+        if problem:
+            db.log("warn", "transcode", f"{os.path.basename(path)}: {problem}")
+        return problem
 
     def _chunk_check(self, jid: int, path: str, wd: str, ext: str, chunks: list, done: int, expected: int,
                      prefix: list, plan: dict) -> str | None:
@@ -1412,7 +1530,7 @@ class Worker:
         tmp, wd, js = plan["tmp"], plan["workdir"], plan.get("hdr10plus_json")
         cur, out = os.path.join(wd, "enc.hevc"), os.path.join(wd, "remux.mkv")
         q = shlex.quote
-        fps = s.get("fps_rational") or "24000/1001"
+        os.makedirs(wd, exist_ok=True)
 
         async def step(name: str, detail: str, script: str, read_total: int | None = None) -> bool:
             self._enter(jid, name, detail)
@@ -1429,6 +1547,18 @@ class Worker:
                           f"{q(probe.FFMPEG)} -nostdin -v error -y -i {q(tmp)} -map 0:V:0 -c copy -bsf:v hevc_mp4toannexb "
                           f"-f hevc {q(cur)}", os.path.getsize(tmp)):
             return
+        # the raw stream loses the frame times: keep the encoder's (the original's, gaps and all) to put back
+        self._detail(jid, "reading the new video's frame times")
+        times = await self._video_times(jid, tmp, wd)
+        if jid in self.cancelled:
+            return
+        if not times:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise RuntimeError("couldn't read the new video's frame times")
+        ts = os.path.join(wd, "timestamps-v2.txt")
+        with open(ts, "w") as fh:
+            fh.write(timing.timestamps_v2(times))
         if plan.get("dv_convert"):
             if not await self._dv_from_source(jid, path, cur, wd, None):
                 if os.path.exists(tmp) and jid not in self.cancelled:
@@ -1439,7 +1569,7 @@ class Worker:
                                  f"mv -f {q(cur + '.x')} {q(cur)}", os.path.getsize(cur)):
             return
         if not await step("Final file", "putting the new video, audio and subtitles together",
-                          f"mkvmerge -q -o {q(out)} --default-duration 0:{fps}fps {q(cur)} -D {q(tmp)}; rc=$?; [ $rc -le 1 ]",
+                          f"mkvmerge -q -o {q(out)} --timestamps 0:{q(ts)} {q(cur)} -D {q(tmp)}; rc=$?; [ $rc -le 1 ]",
                           os.path.getsize(cur) + os.path.getsize(tmp)):
             return
         ok, err = await self._sh(jid, f"mv -f {q(out)} {q(tmp)} && rm -f {q(cur)}")
@@ -1661,6 +1791,7 @@ class Worker:
 
 WORK_SUFFIX = ".mediaman-work"
 PACKETS_FILE = "packets.txt"      # in the work folder: the source's video packet sizes, one per line
+TIMES_FILE = "frame-times.txt"    # in the work folder: the source's frame times in seconds, presentation order
 ORPHAN_AGE = 2 * 86400      # a work folder untouched this long with no job waiting for it is removed
 
 
@@ -1784,6 +1915,15 @@ def read_packet_sizes(path: str) -> list[int]:
     except (OSError, ValueError):
         return []
     return out
+
+
+def read_frame_times(path: str) -> list[float]:
+    """The frame times saved by _read_frame_times, or [] when unavailable."""
+    try:
+        with open(path) as f:
+            return [float(line) for line in f if line.strip()]
+    except (OSError, ValueError):
+        return []
 
 
 def _scandir(d: str) -> list:

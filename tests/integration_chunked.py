@@ -201,6 +201,107 @@ async def main():
           f"source cll={sc['cll']} output cll={oc.get('cll')} — {job['message']}")
     config.update({"target_codec": "auto"})
 
+    # 2d) Sources whose frame times have gaps (as on many disc remuxes), whose audio starts before the video, and
+    # that were cut mid-GOP (undecodable frames at the start). Every frame must keep its original time relative
+    # to the audio — through chunked AV1, chunked HEVC + Dolby Vision, and the single-pass Dolby Vision route.
+    def gap_source(path, secs=24, dv=False):
+        g = "/tmp/gap"
+        os.makedirs(g, exist_ok=True)
+        # 3 frames missing before frame 100, 2 before 250, 40 (1.7 s) before 400
+        sh(f"{FF} -v error -y -f lavfi -i testsrc2=s=640x360:r=24000/1001:d={secs} "
+           "-vf \"setpts=PTS+(gte(N\\,100)*3+gte(N\\,250)*2+gte(N\\,400)*40)/(24000/1001)/TB\" -fps_mode passthrough "
+           "-c:v libx265 -preset ultrafast -pix_fmt yuv420p10le -x265-params 'log-level=error:keyint=48:open-gop=1:"
+           "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
+           "master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400' "
+           f"{g}/v.mkv")
+        if dv:      # Dolby Vision 8.1 RPUs, put back on the original frame times
+            sh(f"{FF} -v error -y -i {g}/v.mkv -map 0:v -c copy -bsf:v hevc_mp4toannexb -f hevc {g}/v.hevc")
+            n = frames(f"{g}/v.mkv")
+            json.dump({"cm_version": "V40", "length": n}, open(f"{g}/gen.json", "w"))
+            sh(f"dovi_tool generate -j {g}/gen.json -o {g}/rpu.bin && "
+               f"dovi_tool inject-rpu -i {g}/v.hevc --rpu-in {g}/rpu.bin -o {g}/vdv.hevc")
+            ts = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+                                 "-of", "csv=p=0", f"{g}/v.mkv"], capture_output=True, text=True).stdout.split()
+            open(f"{g}/ts.txt", "w").write(timing.timestamps_v2(sorted(float(t) for t in ts)))
+            sh(f"mkvmerge -q -o {g}/v.mkv --timestamps 0:{g}/ts.txt {g}/vdv.hevc; [ $? -le 1 ]")
+        # audio starts 21 ms before the picture; then cut mid-GOP with stream copy, as excerpts and some remuxes are
+        sh(f"{FF} -v error -y -itsoffset 0.021 -i {g}/v.mkv -f lavfi -i sine=f=440:d={secs + 3} -map 0:v -map 1:a "
+           f"-c:v copy -c:a ac3 -shortest {g}/full.mkv")
+        sh(f"{FF} -v error -y -ss 2.3 -i {g}/full.mkv -map 0 -c copy {path}")
+
+    def rel_times(path):
+        """(video frame times, audio start) of a file, both measured from the first audio packet."""
+        v = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+                            "-of", "csv=p=0", path], capture_output=True, text=True).stdout.split()
+        a = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time",
+                            "-of", "csv=p=0", path], capture_output=True, text=True).stdout.split()
+        a0 = min(float(x.strip(",")) for x in a)
+        return sorted(round(float(t.strip(",")) - a0, 3) for t in v)
+
+    def decodable(path):
+        """Frame times (from the first audio packet) of the frames a decoder actually outputs."""
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time",
+                            "-of", "csv=p=0", path], capture_output=True, text=True).stdout.split()
+        a = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "packet=pts_time",
+                            "-of", "csv=p=0", path], capture_output=True, text=True).stdout.split()
+        a0 = min(float(x.strip(",")) for x in a)
+        return sorted(round(float(t.strip(",")) - a0, 3) for t in r if t.strip(",") not in ("", "N/A"))
+
+    from app import timing
+    for name, codec, dv, chunked in (("gaps av1 chunked", "av1", False, True),
+                                     ("gaps hevc+dv chunked", "hevc", True, True),
+                                     ("gaps hevc+dv single pass", "hevc", True, False),
+                                     ("gaps av1 single pass (the GPU/VFR route)", "av1", False, False)):
+        config.update({"target_codec": codec})
+        src = "/tmp/lib/src-" + "".join(c if c.isalnum() else "-" for c in name) + ".mkv"
+        gap_source(src, dv=dv)
+        ref = src + ".ref.mkv"
+        sh(f"cp {src} {ref}")
+        want = decodable(ref)
+        s = probe.summarize(probe.ffprobe(src, False))
+        lead = len(rel_times(ref)) - len(want)
+        check(f"{name}: source has gaps, an audio lead and undecodable leading frames",
+              s["cfr"] and len(want) > 400 and lead > 0 and want[0] > 0,
+              f"{len(want)} frames, {lead} undecodable at the start, first frame {want[0]:.3f}s after the audio")
+        real_chunkable = transcode.chunkable
+        if not chunked:
+            transcode.chunkable = lambda *a: False
+        try:
+            jid, _ = await run_job(src)
+        finally:
+            transcode.chunkable = real_chunkable
+        job = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+        plan = db.jload(job["plan"]) or {}
+        check(f"{name}: job done", job["status"] == "done" and bool(plan.get("chunked")) == chunked,
+              f"{job['message']} (chunked={plan.get('chunked')})")
+        if job["status"] != "done":
+            continue
+        got = rel_times(job["path"])
+        worst = max((abs(a - b) for a, b in zip(want, got)), default=99) if len(got) == len(want) else 99
+        check(f"{name}: every frame at its original time against the audio", worst <= 0.0015,
+              f"{len(want)} → {len(got)} frames, worst {worst * 1000:.1f} ms")
+        mp, n = min_psnr(ref, job["path"])
+        check(f"{name}: the right picture at each time (min PSNR {mp:.1f} dB over {n} frames)", mp > 30)
+        if dv:
+            o = probe.summarize(probe.ffprobe(job["path"], False))
+            check(f"{name}: Dolby Vision 8 kept", o["dovi"] and o["dv_profile"] == 8, f"profile={o['dv_profile']}")
+
+    # 2e) the check itself: a file whose gaps were evened out (what releases before 1.11 could make) is refused
+    config.update({"target_codec": "av1"})
+    src = "/tmp/lib/src-collapse.mkv"
+    gap_source(src)
+    real = transcode.timing.timestamps_v2
+    transcode.timing.timestamps_v2 = lambda times, shift=0.0: real(
+        [times[0] + i * 1001 / 24000 for i in range(len(times))], shift)
+    try:
+        jid, _ = await run_job(src)
+    finally:
+        transcode.timing.timestamps_v2 = real
+    job = db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    check("evened-out frame times are refused, original kept",
+          job["status"] == "failed" and "video timing changed" in (job["message"] or "") and os.path.exists(src),
+          job["message"])
+
     # 3) Pause queue freezes the running job; resume continues it
     from app import config
     config.update({"target_codec": "hevc"})

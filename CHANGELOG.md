@@ -2,6 +2,28 @@
 
 All notable changes to MediaMan. Versions follow [semantic versioning](https://semver.org/).
 
+## 1.11.0 — 2026-12-02
+
+- Fixes chunked encodes of files whose frame times have gaps. Some disc remuxes skip a few frames' worth of
+  time here and there (and a few skip seconds). Chunks were cut at evenly spaced times, so after a gap
+  each chunk started a frame early and repeated one; the frame-count check caught it, but only after the
+  whole encode (*Thor: Ragnarok* and *Rogue One* failed this way with 2 and 9 extra frames). Chunks are now
+  cut at the original's real frame times, read in the same pass that counts the frames.
+- The new video keeps the original's frame times instead of getting evenly spaced ones. Evenly spaced
+  times close any gap in the original, which would move the picture ahead of the sound from that point
+  on. This applies to chunked encodes and to the single-pass Dolby Vision and HDR10+ route. It also keeps
+  a video that starts slightly after the audio (or after frames that can't be decoded) where it was,
+  where it used to start at zero.
+- Single-pass encodes (GPU, variable frame rate, AV1 Dolby Vision) keep each frame's own time. ffmpeg used
+  to round frame times to its idea of the frame rate, which drifts when a file's nominal rate isn't exact
+  and could move the picture a few milliseconds against the sound.
+- New check before an original is replaced: every frame's time, and the start and end of every audio
+  track, must match the original's relative to each other (frames within 1 ms, audio within 3 ms, or
+  40 ms for audio converted to E-AC-3). Any difference fails the job and keeps the original, with the first mistimed frame in the
+  message. The frame-count mismatch of a chunked encode now fails right after the chunks are joined.
+- A chunked encode interrupted under an earlier version starts again from the beginning (its chunks were
+  cut the old way).
+
 ## 1.10.0 — 2026-11-26
 
 - New setting, Settings → Transcoding → *Queue order*. *added* (the default) keeps the order files were
