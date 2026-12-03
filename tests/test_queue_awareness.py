@@ -111,3 +111,57 @@ def test_skipped_job_removes_its_chunks(tmp_path, monkeypatch):
     asyncio.run(transcode.worker._run(jid, str(src), False))
     assert db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] == "skipped"
     assert not os.path.exists(wd)
+
+
+def test_retried_job_is_not_still_cancelled(tmp_path, monkeypatch):
+    """Cancel a queued job, then Retry it: it must run, not stop itself at its first step ("cancelled")."""
+    import asyncio
+    from fastapi.testclient import TestClient
+    from app import transcode
+    w = transcode.worker
+    monkeypatch.setattr(w, "paused", False)
+    monkeypatch.setattr(transcode, "in_window", lambda: True)
+    started = []
+
+    async def fake_run(job):
+        started.append((job["id"], job["id"] in w.cancelled))
+    monkeypatch.setattr(w, "run", fake_run)
+    db.x("UPDATE jobs SET status='done' WHERE status IN ('queued','running','paused')")
+    jid = db.x("INSERT INTO jobs(path, status, created) VALUES(?, 'queued', 0)", (str(tmp_path / "F (2001).mkv"),))
+    c = TestClient(main.app)
+    assert c.post(f"/api/jobs/{jid}/cancel").status_code == 200
+    assert c.post(f"/api/jobs/{jid}/retry").status_code == 200
+
+    async def go():
+        await w.tick()
+        await asyncio.sleep(0)
+    asyncio.run(go())
+    assert started == [(jid, False)]
+    w.tasks.pop(jid, None)
+
+
+def test_retry_waits_for_the_cancelled_run_to_stop(tmp_path, monkeypatch):
+    import asyncio
+    from app import transcode
+    w = transcode.worker
+    monkeypatch.setattr(w, "paused", False)
+    monkeypatch.setattr(transcode, "in_window", lambda: True)
+    db.x("UPDATE jobs SET status='done' WHERE status IN ('queued','running','paused')")
+    jid = db.x("INSERT INTO jobs(path, status, created) VALUES(?, 'queued', 0)", (str(tmp_path / "G (2002).mkv"),))
+    before = config.get("concurrent_jobs")
+    config.update({"concurrent_jobs": 2})                       # a free slot, so only the guard can hold it back
+
+    async def go():
+        old = asyncio.get_running_loop().create_future()      # the cancelled run, still stopping
+        w.tasks[jid] = old
+        w.cancelled.add(jid)
+        await w.tick()
+        assert w.tasks[jid] is old and jid in w.cancelled     # not started twice, old run still told to stop
+        assert db.one("SELECT status FROM jobs WHERE id=?", (jid,))["status"] == "queued"
+        old.cancel()
+        w.tasks.pop(jid, None)
+        w.cancelled.discard(jid)
+    try:
+        asyncio.run(go())
+    finally:
+        config.update({"concurrent_jobs": before})

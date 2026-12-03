@@ -916,6 +916,9 @@ class Worker:
         if slots <= 0:
             return
         for job in db.q("SELECT * FROM jobs WHERE status='queued' ORDER BY " + queue_order_sql() + " LIMIT ?", (slots,)):
+            if job["id"] in self.tasks:          # retried while its cancelled run is still stopping: next tick
+                continue
+            self.cancelled.discard(job["id"])    # a job cancelled earlier and then retried starts afresh
             db.x("UPDATE jobs SET status='running', started=?, progress=0, message=NULL WHERE id=?",
                  (time.time(), job["id"]))
             self.tasks[job["id"]] = asyncio.create_task(self.run(job))

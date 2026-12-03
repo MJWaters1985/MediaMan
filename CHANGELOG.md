@@ -23,6 +23,9 @@ All notable changes to MediaMan. Versions follow [semantic versioning](https://s
   message. The frame-count mismatch of a chunked encode now fails right after the chunks are joined.
 - A chunked encode interrupted under an earlier version starts again from the beginning (its chunks were
   cut the old way).
+- Retry on a job that was cancelled while it waited in the queue now runs it. Before, the job stayed
+  marked as cancelled in the running app until it restarted, so it stopped at its first step and failed
+  with "sample extraction failed: cancelled".
 
 ## 1.10.0 — 2026-11-26
 
