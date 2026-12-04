@@ -2,7 +2,7 @@
 
 All notable changes to MediaMan. Versions follow [semantic versioning](https://semver.org/).
 
-## 1.11.0 — 2026-12-02
+## 1.11.0 — 2026-12-03
 
 - Fixes chunked encodes of files whose frame times have gaps. Some disc remuxes skip a few frames' worth of
   time here and there (and a few skip seconds). Chunks were cut at evenly spaced times, so after a gap
