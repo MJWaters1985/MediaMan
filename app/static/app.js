@@ -2,7 +2,7 @@
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const fmtBytes = (n) => { if (!n) return "0 B"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; n = Math.abs(n); while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i > 2 ? 1 : 0) + " " + u[i]; };
+const fmtBytes = (n) => { if (!n) return "0 B"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; n = Math.abs(n); while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i > 2 && n < 100 ? 1 : 0) + " " + u[i]; };
 const fmtDur = (s) => { if (s == null) return ""; s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60); return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`; };
 const ago = (t) => { if (!t) return ""; const d = Date.now() / 1000 - t; return d < 60 ? "just now" : d < 3600 ? Math.floor(d / 60) + "m ago" : d < 86400 ? Math.floor(d / 3600) + "h ago" : new Date(t * 1000).toLocaleDateString(); };
 
@@ -54,7 +54,7 @@ function renderOverview() {
     `<div>${esc(b)}</div><div>${Object.entries(caps).map(([c, v]) => `${c}${v["10bit"] ? " (10-bit)" : ""}`).join(", ")}</div>`).join("");
   const best = hw.best?.[s.target_codec];
   const pathRows = Object.entries(s.paths || {}).map(([k, v]) =>
-    `<div>${esc(k.replace("_dir", ""))}</div><div class="pathcheck"><span class="path">${esc(v.path)}</span> ${v.exists ? (v.writable ? '<span class="ok">✓ writable</span>' : '<span class="bad">read-only</span>') : '<span class="bad">missing</span>'}${v.free != null ? ` <span class="muted">· ${(v.free / 1024 ** 3).toFixed(0)} GB free</span>` : ""}</div>`).join("");
+    `<div>${esc(k.replace("_dir", ""))}</div><div class="pathcheck"><span class="path">${esc(v.path)}</span> ${v.exists ? (v.writable ? '<span class="ok">✓ writable</span>' : '<span class="bad">read-only</span>') : '<span class="bad">missing</span>'}${v.free != null ? ` <span class="muted">· ${fmtBytes(v.free)} free</span>` : ""}</div>`).join("");
   const scan = s.scan || {};
   const items = s.items || {};
   const needs = (items.proposed || 0) + (items.unknown || 0) + (items.conflict || 0) + (items.error || 0);
