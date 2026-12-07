@@ -2,6 +2,11 @@
 
 All notable changes to MediaMan. Versions follow [semantic versioning](https://semver.org/).
 
+## 1.11.2 — 2026-12-07
+
+- Free space in the Overview's Folders card uses the same size format as everywhere else (3.6 TB free rather
+  than 3714 GB free). Sizes of 100 or more in a unit no longer show a decimal (850 GB, not 850.0 GB).
+
 ## 1.11.1 — 2026-12-07
 
 - The Overview's *Completed* and *Space saved* totals are kept when you clear finished jobs from the queue.
