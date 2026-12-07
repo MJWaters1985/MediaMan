@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, config, db, fsbrowse, integrations, organizer, probe, tls, transcode, watcher
 
-VERSION = "1.11.0"
+VERSION = "1.11.1"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 
 app = FastAPI(title="MediaMan", version=VERSION)
@@ -131,7 +131,7 @@ def status():
                   "counts": counts("SELECT status, COUNT(*) n FROM jobs GROUP BY status")},
         "items": counts("SELECT status, COUNT(*) n FROM items WHERE source='scan' GROUP BY status"),
         "imports": counts("SELECT status, COUNT(*) n FROM imports GROUP BY status"),
-        "saved_bytes": (db.one("SELECT SUM(orig_size - new_size) s FROM jobs WHERE status='done'") or {}).get("s") or 0,
+        "totals": db.totals(),      # kept when finished jobs are cleared from the list
         "candidates": (db.one("SELECT COUNT(*) n FROM items WHERE source='scan' AND transcode_hint LIKE '%→%' AND status='ok' "
                                    "AND NOT EXISTS (SELECT 1 FROM transcode_skips k WHERE k.path=items.path AND k.size=items.size)") or {})["n"],
         "paths": paths,
@@ -403,9 +403,17 @@ def job_action(job_id: int, action: str):
 
 @app.delete("/api/jobs")
 def clear_jobs(status: str = "done,skipped,cancelled,failed"):
-    st = status.split(",")
-    db.x("DELETE FROM jobs WHERE status IN (%s)" % ",".join("?" * len(st)), st)
+    st = [x for x in status.split(",") if x in ("done", "skipped", "cancelled", "failed")]
+    if st:
+        db.clear_jobs(st)
     return {"ok": True}
+
+
+@app.post("/api/totals/reset")
+def reset_totals():
+    db.reset_totals()
+    db.log("info", "transcode", "transcoding totals reset")
+    return db.totals()
 
 
 @app.post("/api/queue/{action}")

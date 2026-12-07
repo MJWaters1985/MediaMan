@@ -72,7 +72,7 @@ function renderOverview() {
     </div>
     <div class="card"><h3>Transcoding</h3>
       <div class="big">${q.running || 0} <span class="muted" style="font-size:15px;font-weight:400">running · ${q.queued || 0} queued</span></div>
-      <div class="kv" style="margin-top:10px"><div>Completed</div><div>${q.done || 0}</div><div>Space saved</div><div>${fmtBytes(s.saved_bytes)}</div>
+      <div class="kv" style="margin-top:10px"><div>Completed</div><div>${s.totals?.completed || 0}</div><div>Space saved</div><div>${fmtBytes(s.totals?.saved_bytes || 0)}</div>
       <div>Failed</div><div>${q.failed || 0}</div><div>Queue</div><div>${s.queue?.paused ? "paused" : s.queue?.in_window ? "active" : "outside time window"}</div></div>
       <div class="toolbar" style="margin:12px 0 0"><button onclick="showTab('queue')">Open queue</button>
       <button id="ov-cand" ${s.candidates ? "" : "disabled"}>Queue ${s.candidates || 0} candidates</button></div>
@@ -405,6 +405,16 @@ function aboutCard() {
   </div>`;
 }
 
+function totalsCard() {
+  const t = STATUS.totals || {};
+  return `<div class="card settings-group"><h3>Transcoding totals</h3>
+    <div class="kv"><div>Completed</div><div>${t.completed || 0}</div><div>Space saved</div><div>${fmtBytes(t.saved_bytes || 0)}</div>
+    <div>Counting since</div><div>${t.since ? new Date(t.since * 1000).toLocaleString() : "the start"}</div></div>
+    <p class="muted" style="margin:10px 0">Shown on the Overview. They're kept when you clear finished jobs from the queue.</p>
+    <button type="button" class="danger" id="totals-reset">Reset totals</button>
+  </div>`;
+}
+
 function passwordCard() {
   const a = STATUS.auth || {};
   return `<div class="card settings-group"><h3>Web UI password</h3>
@@ -481,8 +491,13 @@ function renderSettings() {
       else input = `<div style="display:flex;gap:6px"><input style="flex:1" name="${k}" type="${type === "secret" ? "password" : type === "number" ? "number" : "text"}" step="any" value="${esc(s[k] ?? "")}" autocomplete="off">${test ? `<button type="button" class="small" data-test="${test}">Test</button>` : ""}</div>`;
       return `<label>${esc(label)}</label>${input}${hint ? `<div class="hint">${esc(hint)}</div>` : ""}`;
     }).join("")}</div></div>`).join("")}
-    <div class="toolbar"><button class="primary" type="submit">Save settings</button></div></form>` + aboutCard();
+    <div class="toolbar"><button class="primary" type="submit">Save settings</button></div></form>` + totalsCard() + aboutCard();
   $("#rerun-setup").onclick = () => startSetup();
+  $("#totals-reset").onclick = async () => {
+    if (!confirm("Reset the transcoding totals (files completed and space saved) to zero? Only files finished from now on will count. Transcoded files and the job list aren't changed.")) return;
+    const t = await act(() => api("/api/totals/reset", { method: "POST" }), "Totals reset");
+    if (t) { STATUS.totals = t; renderSettings(); }
+  };
   const pw = $("#pw-form");
   if (pw) {
     pw.onsubmit = (e) => {

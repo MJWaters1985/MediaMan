@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS imports (
 -- files whose transcode was skipped for too little savings; ignored again only while size+mtime match
 CREATE TABLE IF NOT EXISTS transcode_skips (
     path TEXT PRIMARY KEY, size INTEGER, mtime REAL, reason TEXT, ts REAL);
+-- running totals for the dashboard: what cleared jobs had saved (archived_*) and when the user last reset them
+CREATE TABLE IF NOT EXISTS totals (key TEXT PRIMARY KEY, value REAL);
 CREATE TABLE IF NOT EXISTS tmdb_cache (q TEXT PRIMARY KEY, data TEXT, ts REAL);
 CREATE TABLE IF NOT EXISTS log (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, level TEXT, area TEXT, msg TEXT);
@@ -91,6 +93,58 @@ def x(sql: str, args=()) -> int:
     with _lock:
         cur = conn().execute(sql, args)
         return cur.lastrowid
+
+
+def _total(c, key: str) -> float:
+    r = c.execute("SELECT value FROM totals WHERE key=?", (key,)).fetchone()
+    return r[0] if r else 0
+
+
+_SINCE = "status='done' AND COALESCE(finished, created, 0) >= ?"
+
+
+def totals() -> dict:
+    """Files transcoded and bytes saved since the totals were last reset: jobs still in the list plus the ones
+    cleared from it."""
+    with _lock:
+        c = conn()
+        since = _total(c, "reset_at")
+        n, saved = c.execute(f"SELECT COUNT(*), COALESCE(SUM(orig_size - new_size), 0) FROM jobs WHERE {_SINCE}",
+                             (since,)).fetchone()
+        return {"completed": int(n + _total(c, "archived_completed")),
+                "saved_bytes": int(saved + _total(c, "archived_saved")),
+                "since": since or None}
+
+
+def clear_jobs(statuses: list[str]) -> None:
+    """Delete jobs with these statuses, first adding the finished ones' results to the stored totals (in one
+    transaction, so a crash can't count them twice or lose them)."""
+    marks = ",".join("?" * len(statuses))
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            since = _total(c, "reset_at")
+            n, saved = c.execute(f"SELECT COUNT(*), COALESCE(SUM(orig_size - new_size), 0) FROM jobs "
+                                 f"WHERE {_SINCE} AND status IN ({marks})", (since, *statuses)).fetchone()
+            for key, add in (("archived_completed", n), ("archived_saved", saved)):
+                c.execute("INSERT INTO totals(key, value) VALUES(?, ?) "
+                          "ON CONFLICT(key) DO UPDATE SET value = value + excluded.value", (key, add))
+            c.execute(f"DELETE FROM jobs WHERE status IN ({marks})", statuses)
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+
+
+def reset_totals() -> None:
+    """Start the totals again from zero: only files finished from now on count."""
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("INSERT OR REPLACE INTO totals(key, value) VALUES('reset_at', ?)", (time.time(),))
+        c.execute("DELETE FROM totals WHERE key IN ('archived_completed', 'archived_saved')")
+        c.execute("COMMIT")
 
 
 LOG_KEEP = 5000          # log rows kept in the database (the Log tab)

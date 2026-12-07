@@ -2,6 +2,13 @@
 
 All notable changes to MediaMan. Versions follow [semantic versioning](https://semver.org/).
 
+## 1.11.1 — 2026-12-07
+
+- The Overview's *Completed* and *Space saved* totals are kept when you clear finished jobs from the queue.
+  They used to be worked out from the jobs still in the list, so *Clear finished* set them back to zero.
+- *Settings → Transcoding totals* shows them and has a *Reset totals* button to start counting again from zero.
+  Resetting doesn't change any files or the job list.
+
 ## 1.11.0 — 2026-12-03
 
 - Fixes chunked encodes of files whose frame times have gaps. Some disc remuxes skip a few frames' worth of
