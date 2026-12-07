@@ -8,6 +8,11 @@ All notable changes to MediaMan. Versions follow [semantic versioning](https://s
   They used to be worked out from the jobs still in the list, so *Clear finished* set them back to zero.
 - *Settings → Transcoding totals* shows them and has a *Reset totals* button to start counting again from zero.
   Resetting doesn't change any files or the job list.
+- Downloads whose torrent has been removed from the downloads folder now leave the Downloads list by themselves:
+  ones still waiting at once, imported, ignored and video-less ones a day after they last changed. Downloads
+  whose torrent is still there stay listed, since that entry is how MediaMan knows it already imported them,
+  and ones that need review or failed stay until you deal with them. Nothing is forgotten while the
+  downloads folder looks empty, in case its share isn't mounted.
 
 ## 1.11.0 — 2026-12-03
 

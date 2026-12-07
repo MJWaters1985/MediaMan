@@ -139,10 +139,30 @@ def poll() -> None:
             continue
         _stable.pop(name, None)
         process_entry(name, sig)
-    # entries removed from the downloads folder (torrent deleted) disappear from the waiting list
-    for row in db.q("SELECT id, entry FROM imports WHERE status='waiting'"):
-        if not os.path.exists(os.path.join(dl, row["entry"])):
-            db.x("DELETE FROM imports WHERE id=?", (row["id"],))
+    forget_removed(dl, now)
+
+
+FINISHED_KEEP = 86400    # seconds a finished download stays listed after its torrent is removed
+
+
+def forget_removed(dl: str, now: float) -> None:
+    """Drop downloads whose torrent has been removed from the downloads folder: waiting ones at once, finished
+    ones (imported, ignored, no videos) a day after they last changed, so recent imports stay visible. While the
+    torrent is still there the entry must stay: it is how the watcher knows it already imported it. Entries
+    that need attention (review, failed) stay until the user deals with them."""
+    try:
+        if not any(not n.startswith((".", "@")) and n != "#recycle" for n in os.listdir(dl)):
+            return      # an empty downloads folder may be an unmounted share: don't forget everything
+    except OSError:
+        return
+    for row in db.q("SELECT id, entry, status, updated FROM imports WHERE status IN "
+                    "('waiting', 'imported', 'ignored', 'empty')"):
+        if os.path.lexists(os.path.join(dl, row["entry"])):
+            continue
+        if row["status"] != "waiting" and now - (row["updated"] or 0) < FINISHED_KEEP:
+            continue
+        db.x("DELETE FROM items WHERE import_id=? AND status!='applied'", (row["id"],))
+        db.x("DELETE FROM imports WHERE id=?", (row["id"],))
 
 
 async def loop():
