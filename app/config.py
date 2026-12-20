@@ -18,6 +18,7 @@ DEFAULTS: dict = {
     # wizard picks the real folders inside it
     "movies_dir": "/media/Movies",
     "tv_dir": "/media/Shows",
+    "movies_3d_dir": "",            # Jellyfin's 3D movies library: 3D films go here, 2D ones to the Movies folders
     "movies_more_dirs": [],         # more Movies folders (other pools/datasets); files there stay where they are
     "tv_more_dirs": [],             # more TV folders
     "extra_scan_dirs": [],          # unsorted folders to scan; proposals move files into movies/tv

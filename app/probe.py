@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 
-from . import db
+from . import db, stereo
 
 
 def _bin(name: str) -> str:
@@ -198,5 +198,6 @@ def summarize(data: dict | None) -> dict:
                   for a in audio],
         "subs": [{"codec": s.get("codec_name"), "lang": (s.get("tags") or {}).get("language")} for s in subs],
         "tags": tags,
+        "stereo": stereo.probe_kind(data),   # "sbs", "tab", "mvc" or None (2D)
         "mediaman": any(k.startswith("mediaman") for k in tags),
     }

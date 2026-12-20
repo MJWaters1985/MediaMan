@@ -14,7 +14,7 @@ import signal
 import subprocess
 import time
 
-from . import config, db, probe, timing
+from . import config, db, probe, stereo, timing
 
 CODEC_RANK = {"av1": 3, "hevc": 2, "vp9": 2, "h264": 1}
 ENCODERS = {
@@ -597,6 +597,11 @@ def vmaf_enabled() -> bool:
 def make_plan(path: str, s: dict, force: bool = False, crf: int | None = None) -> dict:
     if not hw.get("detected"):
         detect_hardware()
+    fmt = stereo.format_for(path, s)
+    if fmt:
+        # even when forced: an MVC (Blu-ray 3D) encode keeps only the left eye, and a side-by-side one loses
+        # its 3D flag. The 3D Blu-ray app makes these files, already compressed.
+        return {"transcode": False, "reason": f"3D ({fmt}) — 3D films aren't transcoded"}
     ok, reason = assess(s, force)
     plan = {"transcode": ok, "reason": reason}
     if not ok:

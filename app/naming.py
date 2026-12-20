@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 
+from . import stereo
 from .identify import COUNTRY_SUFFIX, SUB_EXT, norm, parse_folder_name
 
 LANGS = {
@@ -117,8 +118,12 @@ def pick_root(info: dict, roots, prefer: str | None = None) -> str | None:
 
 
 def build_path(info: dict, ext: str, movies_root, tv_root, include_ids: bool = True,
-               include_episode_title: bool = False, prefer_root: str | None = None) -> str | None:
-    """movies_root / tv_root: one folder or a list (main folder first)."""
+               include_episode_title: bool = False, prefer_root: str | None = None,
+               movies_3d_root: str | None = None) -> str | None:
+    """movies_root / tv_root: one folder or a list (main folder first). A 3D film (info["stereo"]) goes to
+    movies_3d_root when one is set, and its name ends in Jellyfin's 3D tag (".3D.FSBS")."""
+    if info.get("type") == "movie" and info.get("stereo") and movies_3d_root:
+        movies_root, prefer_root = movies_3d_root, None
     if not info.get("title"):
         return None
     ext = ext.lower()
@@ -133,6 +138,8 @@ def build_path(info: dict, ext: str, movies_root, tv_root, include_ids: bool = T
             base += f" - {clean(info['edition'])}"
         if info.get("part"):
             base += f" - part{info['part']}"
+        if info.get("stereo"):
+            base += stereo.tag(info["stereo"])
         return os.path.join(movies_root, folder, base + ext)
 
     folder = series_folder(info, tv_root, include_ids)

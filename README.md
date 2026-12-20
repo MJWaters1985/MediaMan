@@ -54,6 +54,23 @@ Shows/Series (Year) [tvdbid-N]/Season 01/Series S01E02[-E03][ - Episode Title].e
 Shows/Series/Season 00/Series S00E01.ext        (specials)
 ```
 
+**3D films** get their own library when **3D Movies library** is set (Settings → Folders), for a
+Jellyfin library of 3D movies. A film is 3D when its file or folder name says so (`3D` with `HSBS`,
+`FSBS`, `H-SBS`, `Half-SBS`, `SBS`, `HTAB`, `FTAB`, `Half-OU`, `MVC`, `BD3D`, …) or when the file is
+flagged side by side or top and bottom, or holds a Blu-ray 3D (MVC) stream. A plain "3D" in a title
+(*Step Up 3D*) doesn't count. 3D films are named with the tag Jellyfin reads, which also picks the
+playback mode:
+
+```
+3D Movies/Title (Year) [tmdbid-N]/Title (Year)[ - Edition].3D.FSBS.ext      (or HSBS, FTAB, HTAB, MVC)
+```
+
+Half or full comes from the name, else from the picture size (3840×1080 is full side by side). A 3D
+film in the Movies library moves to 3D Movies on the next scan, and a 2D film in 3D Movies moves to
+Movies. 3D films are never transcoded, not even with **Force**: an MVC encode keeps only the left eye,
+and a side-by-side one loses its 3D flag. The 3D Blu-ray to SBS app writes files in this layout; point
+its "Save to" at the 3D Movies folder. With no 3D library set, 3D films stay in Movies, still tagged.
+
 Sidecar subtitles move with the video. `Movie.en.forced.srt` keeps its language and flags, and
 release-group `Subs/2_English.srt` becomes `Title (Year).en.srt`. When a movie is the only video in
 its folder, the folder artwork (`poster.jpg`, `fanart.jpg`, `movie.nfo`, …) moves with it.

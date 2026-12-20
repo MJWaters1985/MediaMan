@@ -7,7 +7,7 @@ import shutil
 import threading
 import time
 
-from . import config, db, integrations, naming, probe, transcode
+from . import config, db, integrations, naming, probe, stereo, transcode
 from .identify import ARTWORK, identify, in_extras, is_sample, is_video
 
 scan_state = {"running": False, "total": 0, "done": 0, "current": "", "started": None, "finished": None}
@@ -27,8 +27,14 @@ def library_dirs(kind: str) -> list[str]:
     return out
 
 
+def movies_3d_dir() -> str | None:
+    return config.get("movies_3d_dir") or None
+
+
 def roots() -> list[tuple[str, str | None]]:
     out = [(d, "movies") for d in library_dirs("movies")] + [(d, "tv") for d in library_dirs("tv")]
+    if movies_3d_dir() and movies_3d_dir() not in [d for d, _ in out]:
+        out.append((movies_3d_dir(), "movies"))
     for d in config.get("extra_scan_dirs") or []:
         out.append((d, None))
     return out
@@ -84,7 +90,8 @@ def propose(info: dict, path: str) -> str | None:
         info, os.path.splitext(path)[1], library_dirs("movies"), library_dirs("tv"),
         include_ids=config.get("naming_include_ids"),
         include_episode_title=config.get("naming_include_episode_title"),
-        prefer_root=root if kind == want else None)
+        prefer_root=root if kind == want and root != movies_3d_dir() else None,
+        movies_3d_root=movies_3d_dir())
 
 
 def refresh_item(path: str, source: str, root: str | None, root_kind: str | None,
@@ -100,6 +107,9 @@ def refresh_item(path: str, source: str, root: str | None, root_kind: str | None
         info = identify(path, root, root_kind, summ.get("tags"))
         if lookup:
             integrations.enrich(info)
+    # 3D or not is decided again on every scan: from the names, else from the file itself
+    rel = os.path.relpath(path, root) if root else os.path.basename(path)
+    info["stereo"] = stereo.format_for(rel, summ) if info.get("type") == "movie" else None
     proposed = propose(info, path)
     from .identify import score
     info["confidence"] = score(info, root_kind)
@@ -108,7 +118,8 @@ def refresh_item(path: str, source: str, root: str | None, root_kind: str | None
         status = existing["status"]
     if source == "import" and status == "ok":
         status = "applied"
-    hint = transcode.assess(summ)[1] if summ else "unreadable"
+    hint = (f"3D ({info['stereo']}) — not transcoded" if info.get("stereo") else
+            transcode.assess(summ)[1] if summ else "unreadable")
     st_size = os.path.getsize(path) if os.path.exists(path) else 0
     row = (path, source, import_id, info["type"], db.jdump(info), info["confidence"], proposed, status,
            None, st_size, summ.get("vcodec"), summ.get("height"), int(bool(summ.get("hdr"))), hint, time.time())

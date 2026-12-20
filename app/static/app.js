@@ -142,7 +142,7 @@ $$("#lib-bulk [data-bulk]").forEach((b) => b.onclick = async () => {
 function lookupsOn() { return !!(SETTINGS.identify_with_jellyfin && SETTINGS.jellyfin_url && SETTINGS.jellyfin_api_key); }
 
 function rootOf(p) {
-  for (const k of ["movies_dir", "tv_dir", "downloads_dir", ...(SETTINGS.movies_more_dirs || []), ...(SETTINGS.tv_more_dirs || []), ...(SETTINGS.extra_scan_dirs || [])]) {
+  for (const k of ["movies_3d_dir", "movies_dir", "tv_dir", "downloads_dir", ...(SETTINGS.movies_more_dirs || []), ...(SETTINGS.tv_more_dirs || []), ...(SETTINGS.extra_scan_dirs || [])]) {
     const r = SETTINGS[k] || k; if (p && r && r.startsWith("/") && p.startsWith(r + "/")) return r;
   }
   return "";
@@ -337,6 +337,7 @@ async function loadQueue() {
 const FIELDS = [
   ["Folders (paths inside the container)", [
     ["movies_dir", "Movies library", "folder", "The folder Jellyfin's Movies library uses. Browse lists the folders mounted into MediaMan."],
+    ["movies_3d_dir", "3D Movies library", "folder", "Optional: the folder of Jellyfin's 3D movies library. 3D films (side-by-side, top-and-bottom or Blu-ray 3D MVC, recognised from the name or the file) go here, named with Jellyfin's 3D tag (Title (Year).3D.FSBS.mkv); 2D films go to the Movies library. 3D films are never transcoded. Empty: 3D films stay in the Movies library, still tagged."],
     ["movies_more_dirs", "More Movies folders", "folders", "Optional, one per line: other Movies folders (e.g. on another pool). Files there stay where they are; new imports go to the folder that already has that title, otherwise the Movies library above."],
     ["tv_dir", "TV library", "folder", "The folder Jellyfin's Shows library uses."],
     ["tv_more_dirs", "More TV folders", "folders", "Optional, one per line. A series is never split: new episodes go to whichever folder already has the show."],

@@ -15,6 +15,8 @@ import xml.etree.ElementTree as ET
 
 from guessit import guessit
 
+from . import stereo
+
 VIDEO_EXT = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".ts", ".m2ts", ".mpg", ".mpeg",
              ".webm", ".flv", ".vob", ".ogm", ".divx", ".3gp"}
 SUB_EXT = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".smi"}
@@ -190,6 +192,8 @@ def identify(path: str, root: str | None = None, root_kind: str | None = None,
         "resolution": g.get("screen_size"),
         "ids": {},
     }
+    if kind == "movie" and stereo.name_format(rel.replace(os.sep, " "))[0]:
+        info["title"] = stereo.clean_title(info["title"])     # "Guardians of the Galaxy 3D SBS" → the real title
     if g.get("country") and info["title"]:
         info["title"] = f"{info['title']} ({g['country']})"
     if kind == "movie":
@@ -243,6 +247,8 @@ def identify(path: str, root: str | None = None, root_kind: str | None = None,
         mf = parse_folder_name(dirs[0])
         if mf.get("year"):
             info["title"], info["year"] = mf["title"], mf["year"]
+            if stereo.name_format(dirs[0])[0]:
+                info["title"] = stereo.clean_title(info["title"])   # "Guardians of the Galaxy 3D SBS (2014)"
             info["ids"].update(mf["ids"])
             signals.append("library-movie-folder")
 

@@ -2,6 +2,19 @@
 
 All notable changes to MediaMan. Versions follow [semantic versioning](https://semver.org/).
 
+## 1.12.0 — 2026-12-20
+
+- 3D films get their own library. New setting Settings → Folders → *3D Movies library*: the folder of a
+  Jellyfin 3D movies library. A film is 3D when its file or folder name says so (3D with HSBS, FSBS,
+  H-SBS, Half-SBS, SBS, HTAB, FTAB, Half-OU, MVC, BD3D, …) or when the file is flagged side by side or top
+  and bottom, or holds a Blu-ray 3D (MVC) stream; a plain "3D" in a title doesn't count. Scans and imports
+  put 3D films there as `Title (Year) [tmdbid-N]/Title (Year).3D.FSBS.mkv`, the tag Jellyfin reads to play
+  them in 3D, and move 2D films out of it into Movies. The 3D words come out of the title ("Guardians of
+  the Galaxy 3D SBS" is looked up as "Guardians of the Galaxy"). Without the setting, 3D films stay in
+  Movies, still tagged.
+- 3D films are never transcoded, not even with Force: an MVC encode keeps only the left eye, and a
+  side-by-side one loses its 3D flag. Before, a 3D file was treated like any other.
+
 ## 1.11.2 — 2026-12-07
 
 - Free space in the Overview's Folders card uses the same size format as everywhere else (3.6 TB free rather

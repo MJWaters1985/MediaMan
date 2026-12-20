@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import auth, config, db, fsbrowse, integrations, organizer, probe, tls, transcode, watcher
 
-VERSION = "1.11.2"
+VERSION = "1.12.0"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 
 app = FastAPI(title="MediaMan", version=VERSION)
@@ -119,6 +119,8 @@ def status():
     for kind, label in (("movies", "movies"), ("tv", "tv")):
         for i, p in enumerate(organizer.library_dirs(kind)):
             paths[label if i == 0 else f"{label} {i + 1}"] = folder(p)
+    if organizer.movies_3d_dir():
+        paths["3D movies"] = folder(organizer.movies_3d_dir())
     paths["downloads"] = folder(config.get("downloads_dir"))
     return {
         "version": VERSION,
